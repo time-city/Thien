@@ -394,9 +394,20 @@ function ZaloConnectionWidget() {
     let pollInterval: NodeJS.Timeout | null = null;
     const checkStatus = async () => {
       try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 8000);
         const response = await fetch('/api/zalobot/status', {
-          headers: { "x-api-key": process.env.NEXT_PUBLIC_ZALO_BOT_API_KEY || "" }
+          headers: { "x-api-key": process.env.NEXT_PUBLIC_ZALO_BOT_API_KEY || "" },
+          signal: controller.signal,
         });
+        clearTimeout(timeoutId);
+
+        if (!response.ok) {
+          setIsLoggedIn(false);
+          setStatusMessage(`❌ Máy chủ Zalo Bot chưa bật hoặc mất kết nối (HTTP ${response.status})`);
+          return;
+        }
+
         const data = await response.json().catch(() => null);
         const isConnected = data?.loggedIn || data?.isLoggedIn || data?.status === 'ready' || data?.status === 'logged_in';
         if (isConnected) {
@@ -407,11 +418,11 @@ function ZaloConnectionWidget() {
           }
         } else {
           setIsLoggedIn(false);
-          setStatusMessage(data?.message || 'Chưa kết nối. Vui lòng đăng nhập.');
+          setStatusMessage(data?.message || 'Chưa kết nối. Vui lòng bấm "Lấy mã QR Đăng Nhập".');
         }
       } catch (error) {
         setIsLoggedIn(false);
-        setStatusMessage('❌ Không thể kết nối tới server Zalo Bot');
+        setStatusMessage('❌ Không thể kết nối tới máy chủ Zalo Bot (Cổng 8080 chưa chạy hoặc VPS đang tắt)');
       }
     };
 

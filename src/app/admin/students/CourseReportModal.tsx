@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { X, Download, FileText, Loader2, Banknote, CreditCard, Send, AlertTriangle } from "lucide-react";
+import { X, Download, FileText, Loader2, Banknote, CreditCard, Send, AlertTriangle, Copy } from "lucide-react";
 import { getStudentCombinedReport, StudentCombinedReport, markReportAsSent } from "@/actions/report";
 import { processStudentPayment, applyDiscount } from "@/actions/invoice";
 import { CurrencyInput } from "@/components/ui/CurrencyInput";
@@ -101,18 +101,18 @@ export default function CourseReportModal({
     // Polling database để kiểm tra trạng thái thanh toán từ Webhook
     const interval = setInterval(async () => {
       try {
-        const debt = await import("@/actions/invoice").then(m => m.getTotalDebt(studentId));
+        const debt = await import("@/actions/invoice").then(m => m.getTotalDebt(studentId, month, year));
 
         if (debt <= 0) {
           clearInterval(interval);
           toast.success("Thanh toán thành công toàn bộ học phí qua mã QR!");
+          onSuccess?.();
           onClose(); // Đóng modal tự động
-          window.location.reload(); // Refresh toàn trang cho chắc chắn ăn dữ liệu
         } else if (debt < initialDebt) {
           setInitialDebt(debt);
           toast.success(`Đã nhận thanh toán một phần qua mã QR! Cần thu thêm: ${debt.toLocaleString("vi-VN")} đ`);
+          onSuccess?.();
           onClose();
-          window.location.reload();
         }
       } catch (e) {
         // Im lặng bỏ qua nếu lỗi mạng
@@ -122,7 +122,7 @@ export default function CourseReportModal({
     return () => {
       clearInterval(interval);
     };
-  }, [isOpen, studentId, initialDebt, onClose]);
+  }, [isOpen, studentId, initialDebt, month, year, onClose, onSuccess]);
 
   // Tự động gửi Zalo nếu có cờ autoSend
   useEffect(() => {
@@ -448,6 +448,20 @@ _Phụ huynh đã nộp nhưng hệ thống chưa cập nhật, vui lòng nhắn
   // Log ra console để tiện việc test Webhook
   console.log(`[DEBUG QR] Nội dung quét: ${descString} | Số tiền: ${finalPrice}`);
 
+  const handleCopyBankInfo = () => {
+    const text = `THÔNG TIN THANH TOÁN HỌC PHÍ\n• Học sinh: ${studentName}\n• Ngân hàng: MBBank (Quân Đội)\n• Số tài khoản: 0700107189999\n• Chủ tài khoản: LÊ NGUYỄN BÁ THIỆN\n• Số tiền: ${finalPrice.toLocaleString('vi-VN')} đ\n• Nội dung CK: ${descString}`;
+    navigator.clipboard.writeText(text);
+    toast.success("Đã sao chép thông tin chuyển khoản!");
+  };
+
+  const totalSessions = report?.logs?.length || 0;
+  const presentCount = report?.logs?.filter(l => l.attendanceStatus === "PRESENT").length || 0;
+  const lateCount = report?.logs?.filter(l => l.attendanceStatus === "LATE").length || 0;
+  const excusedCount = report?.logs?.filter(l => l.attendanceStatus === "EXCUSED").length || 0;
+  const unexcusedCount = report?.logs?.filter(l => l.attendanceStatus === "UNEXCUSED").length || 0;
+  const totalAbsent = excusedCount + unexcusedCount;
+  const hwGoodOrDone = report?.logs?.filter(l => l.homeworkStatus === "GOOD" || l.homeworkStatus === "DONE").length || 0;
+
   const handleDownloadQr = async () => {
     try {
       const response = await fetch(qrUrl);
@@ -471,9 +485,9 @@ _Phụ huynh đã nộp nhưng hệ thống chưa cập nhật, vui lòng nhắn
 
     setIsProcessing(true);
     try {
-      const res = await processStudentPayment(studentId, amount, "CASH");
+      const res = await processStudentPayment(studentId, amount, "CASH", undefined, month, year);
       if (res.success) {
-        toast.success("Đã xác nhận thanh toán & cộng buổi học!");
+        toast.success("Đã xác nhận thanh toán học phí!");
         await fetchReport();
         onSuccess?.();
       } else {
@@ -492,9 +506,9 @@ _Phụ huynh đã nộp nhưng hệ thống chưa cập nhật, vui lòng nhắn
 
     setIsProcessingTransfer(true);
     try {
-      const res = await processStudentPayment(studentId, amount, "BANK_TRANSFER");
+      const res = await processStudentPayment(studentId, amount, "BANK_TRANSFER", undefined, month, year);
       if (res.success) {
-        toast.success("Đã xác nhận chuyển khoản & cộng buổi học!");
+        toast.success("Đã xác nhận chuyển khoản học phí!");
         await fetchReport();
         onSuccess?.();
       } else {
@@ -511,7 +525,7 @@ _Phụ huynh đã nộp nhưng hệ thống chưa cập nhật, vui lòng nhắn
     if (discountAmount <= 0) return toast.error("Vui lòng nhập số tiền khấu hao hợp lệ");
     setIsApplyingDiscount(true);
     try {
-      const res = await applyDiscount(studentId, discountAmount);
+      const res = await applyDiscount(studentId, discountAmount, month, year);
       if (res.success) {
         toast.success("Đã áp dụng giảm giá vào hóa đơn!");
         setDiscountAmountStr("");
@@ -655,6 +669,14 @@ _Phụ huynh đã nộp nhưng hệ thống chưa cập nhật, vui lòng nhắn
                 </button>
               </>
             )}
+            <button
+              onClick={handleCopyBankInfo}
+              disabled={loading || !report}
+              className="w-full h-8 md:h-10 mb-1.5 md:mb-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-md md:rounded-xl font-bold text-[11px] md:text-xs transition-all flex items-center justify-center gap-1.5 disabled:opacity-50 border border-slate-200 shadow-sm"
+            >
+              <Copy size={14} className="text-slate-500" />
+              Sao chép thông tin CK (STK, Cú pháp)
+            </button>
             <button
               onClick={handleExportPng}
               disabled={loading || exporting || !report}

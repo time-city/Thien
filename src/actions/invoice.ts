@@ -148,9 +148,9 @@ export async function getPreviousMonthAttendanceSummary(month: number, year: num
   return result;
 }
 
-export async function getTotalDebt(studentId: string): Promise<number> {
-  // Tự động sinh hóa đơn cho các enrollment cạn buổi (<= 2) mà chưa có hóa đơn
-  await autoCreateInvoices(studentId);
+export async function getTotalDebt(studentId: string, month?: number, year?: number): Promise<number> {
+  // Tự động sinh hóa đơn cho đúng tháng đang kiểm tra (hoặc tháng hiện tại nếu không truyền)
+  await autoCreateInvoices(studentId, month, year);
 
   const invoices = await prisma.invoice.findMany({
     where: {
@@ -158,7 +158,19 @@ export async function getTotalDebt(studentId: string): Promise<number> {
       status: "PENDING"
     }
   });
-  return invoices.reduce((sum, inv) => sum + (inv.expectedAmount - inv.amountPaid), 0);
+
+  const filteredInvoices = (month && year)
+    ? invoices.filter(inv => {
+        const details = inv.details as any;
+        if (details?.billingType === "MONTHLY_TUITION") {
+          return details.month === month && details.year === year;
+        }
+        if (details?.billingType === "MONTHLY") return false;
+        return true;
+      })
+    : invoices;
+
+  return filteredInvoices.reduce((sum, inv) => sum + (inv.expectedAmount - inv.amountPaid), 0);
 }
 
 // Hàm phụ trợ tự động lên hóa đơn cho các Enrollment đến hạn
@@ -173,13 +185,19 @@ export async function autoCreateInvoices(studentId: string, month?: number, year
       studentId, 
       status: "ACTIVE"
     },
-    include: { class: true }
+    include: { class: true, student: true }
   });
 
   for (const enr of enrollments) {
+    // Bỏ qua nếu tháng mục tiêu nằm trước tháng bắt đầu vào học
+    const enrollStartDate = enr.startDate || enr.createdAt || enr.student.createdAt;
+    const startYear = enrollStartDate.getFullYear();
+    const startMonth = enrollStartDate.getMonth() + 1;
+    if (targetYear < startYear || (targetYear === startYear && targetMonth < startMonth)) {
+      continue;
+    }
+
     // Tìm hóa đơn của tháng này (bất kể PENDING hay PAID)
-    // Prisma không hỗ trợ lọc JSON trực tiếp tốt trên SQLite/một số DB, nên lọc thủ công ở mảng trả về hoặc query mở rộng
-    // Do số lượng hóa đơn của 1 student không quá lớn, ta fetch PENDING hoặc PAID rồi lọc
     const existingInvoices = await prisma.invoice.findMany({
       where: {
         studentId,
@@ -231,13 +249,16 @@ export async function processStudentPayment(
   studentId: string,
   amountPaid: number,
   paymentMethod: "CASH" | "BANK_TRANSFER",
-  transactionRef?: string
+  transactionRef?: string,
+  month?: number,
+  year?: number,
+  skipZaloNotify?: boolean
 ): Promise<{ success: boolean; message?: string }> {
   try {
     if (amountPaid < 0) return { success: false, message: "Số tiền thanh toán không được âm" };
 
-    // Tự động sinh hóa đơn cho những lớp cạn buổi trước khi đập tiền vào
-    await autoCreateInvoices(studentId);
+    // Chỉ sinh hóa đơn cho đúng tháng đang chọn (nếu có truyền month/year), tránh đẻ nhầm hóa đơn tháng mới khi thu bù tháng cũ
+    await autoCreateInvoices(studentId, month, year);
 
     let sessionLines = "";
 
@@ -245,8 +266,8 @@ export async function processStudentPayment(
       // 0. KHÓA ROW-LEVEL ĐỂ CHỐNG RACE CONDITION
       await tx.$executeRaw`SELECT id FROM "students" WHERE id = ${studentId}::uuid FOR UPDATE`;
 
-      // 1. Lấy tất cả các hóa đơn cần thanh toán
-      const pendingInvoices = await tx.invoice.findMany({
+      // 1. Lấy tất cả các hóa đơn PENDING của học sinh
+      const rawPendingInvoices = await tx.invoice.findMany({
         where: {
           studentId,
           status: "PENDING"
@@ -259,7 +280,30 @@ export async function processStudentPayment(
         }
       });
 
-      if (pendingInvoices.length === 0) {
+      // Lọc bỏ hóa đơn chuẩn cũ trùng lặp (billingType === "MONTHLY") và lọc theo tháng nếu có chỉ định (month, year)
+      const candidateInvoices = rawPendingInvoices.filter(inv => {
+        const details = inv.details as any;
+        if (details?.billingType === "MONTHLY") return false;
+        if (month && year && details?.billingType === "MONTHLY_TUITION") {
+          return details.month === month && details.year === year;
+        }
+        return true;
+      });
+
+      // Sắp xếp ưu tiên tháng/năm cũ trước -> tháng/năm mới sau
+      candidateInvoices.sort((a, b) => {
+        const da = (a.details as any) || {};
+        const db = (b.details as any) || {};
+        const ya = da.year ?? 0;
+        const yb = db.year ?? 0;
+        if (ya !== yb) return ya - yb;
+        const ma = da.month ?? 0;
+        const mb = db.month ?? 0;
+        if (ma !== mb) return ma - mb;
+        return a.createdAt.getTime() - b.createdAt.getTime();
+      });
+
+      if (candidateInvoices.length === 0) {
          // Thanh toán khi không có nợ -> OVERPAID
          await tx.tuitionException.create({
            data: {
@@ -273,81 +317,109 @@ export async function processStudentPayment(
          return; // Kết thúc transaction sớm
       }
 
-      const totalExpected = pendingInvoices.reduce((sum, inv) => sum + inv.expectedAmount, 0);
+      // Gom nhóm hóa đơn theo từng kỳ (year-month) để không bao giờ gạch lấn sang tháng sau khi đã hết tiền
+      const monthGroups: (typeof candidateInvoices)[] = [];
+      const groupMap = new Map<string, typeof candidateInvoices>();
+      for (const inv of candidateInvoices) {
+        const d = (inv.details as any) || {};
+        const key = (d.year && d.month) ? `${d.year}-${String(d.month).padStart(2, "0")}` : "OTHER";
+        if (!groupMap.has(key)) {
+          const arr: typeof candidateInvoices = [];
+          groupMap.set(key, arr);
+          monthGroups.push(arr);
+        }
+        groupMap.get(key)!.push(inv);
+      }
+
       const tRef = transactionRef || `${paymentMethod}-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
       let itemIndex = 0;
-      let classNames: string[] = [];
-
+      let settledClassNames: string[] = [];
+      let totalSettledExpected = 0;
       let remainingCash = amountPaid;
+      const touchedEnrollmentIds = new Set<string>();
 
-      // 2. Xử lý tất cả các hóa đơn PENDING
-      for (const invoice of pendingInvoices) {
-        // Đổi trạng thái thành PAID bất kể số tiền
-        await tx.invoice.update({
-          where: { id: invoice.id },
-          data: {
-            amountPaid: invoice.expectedAmount,
-            status: "PAID",
-            transactionCode: tRef
-          }
-        });
+      // 2. Phân bổ theo từng kỳ tháng (chỉ sang tháng tiếp theo nếu vẫn còn tiền dư > 0)
+      for (let gIdx = 0; gIdx < monthGroups.length; gIdx++) {
+        if (gIdx > 0 && remainingCash <= 0) {
+          break; // Đã hết tiền sau khi thanh toán tháng cũ -> giữ nguyên PENDING cho tháng mới!
+        }
 
-        if (invoice.enrollment) {
-          const trEnrollment = invoice.enrollment;
-          classNames.push(trEnrollment.class.name);
+        const group = monthGroups[gIdx];
+        for (const invoice of group) {
+          const needed = Math.max(0, invoice.expectedAmount - invoice.amountPaid);
+          totalSettledExpected += needed;
 
-          // Phân bổ log PaymentHistory (chia tiền tượng trưng cho từng lớp)
-          const logAmount = Math.min(Math.max(0, remainingCash), invoice.expectedAmount);
-          remainingCash -= logAmount;
-
-          await tx.paymentHistory.create({
+          await tx.invoice.update({
+            where: { id: invoice.id },
             data: {
-              studentId,
-              classId: trEnrollment.classId,
-              amount: logAmount,
-              paymentMethod,
-              status: "SUCCESS",
-              transactionCode: `${tRef}-${itemIndex++}`,
-              voucherRef: trEnrollment.currentVoucher
+              amountPaid: invoice.expectedAmount,
+              status: "PAID",
+              transactionCode: tRef
             }
           });
 
-          // [MONTHLY BILLING] Không cộng buổi nữa, chỉ cập nhật feeStatus
-          const invoiceDetails = invoice.details as any;
-          const paidMonth = invoiceDetails?.month;
-          const paidYear = invoiceDetails?.year;
-          const monthLabel = (paidMonth && paidYear)
-            ? `tháng ${paidMonth}/${paidYear}`
-            : `tháng hiện tại`;
+          if (invoice.enrollment) {
+            const trEnrollment = invoice.enrollment;
+            settledClassNames.push(trEnrollment.class.name);
+            touchedEnrollmentIds.add(trEnrollment.id);
 
-          await tx.enrollment.update({
-            where: { id: trEnrollment.id },
-            data: { feeStatus: "PAID" }
-          });
+            const logAmount = Math.min(Math.max(0, remainingCash), needed);
+            remainingCash -= logAmount;
 
-          sessionLines += `• ${trEnrollment.class.name}: Đã thanh toán học phí ${monthLabel}\n`;
+            await tx.paymentHistory.create({
+              data: {
+                studentId,
+                classId: trEnrollment.classId,
+                amount: logAmount,
+                paymentMethod,
+                status: "SUCCESS",
+                transactionCode: `${tRef}-${itemIndex++}`,
+                voucherRef: trEnrollment.currentVoucher
+              }
+            });
+
+            const invoiceDetails = invoice.details as any;
+            const paidMonth = invoiceDetails?.month;
+            const paidYear = invoiceDetails?.year;
+            const monthLabel = (paidMonth && paidYear)
+              ? `tháng ${paidMonth}/${paidYear}`
+              : `tháng hiện tại`;
+
+            sessionLines += `• ${trEnrollment.class.name}: Đã thanh toán học phí ${monthLabel}\n`;
+          }
         }
       }
 
-      // Xử lý tiền dư (nếu còn)
+      // Cập nhật feeStatus cho từng enrollment dựa trên việc còn hóa đơn PENDING nào không
+      for (const enrId of touchedEnrollmentIds) {
+        const remainingPendingCount = await tx.invoice.count({
+          where: { enrollmentId: enrId, status: "PENDING" }
+        });
+        await tx.enrollment.update({
+          where: { id: enrId },
+          data: { feeStatus: remainingPendingCount > 0 ? "UNPAID" : "PAID" }
+        });
+      }
+
+      // Xử lý tiền dư (nếu còn sau khi đã thanh toán hết các kỳ nợ)
       if (remainingCash > 0) {
         await tx.tuitionException.create({
           data: {
             studentId,
             amount: remainingCash,
             type: "OVERPAID",
-            note: `Thanh toán dư cho các môn: ${classNames.join(", ")}`
+            note: `Thanh toán dư cho các môn: ${settledClassNames.join(", ")}`
           }
         });
       } 
-      // Xử lý tiền thiếu
-      else if (amountPaid < totalExpected) {
+      // Xử lý tiền thiếu (chỉ tính trên các kỳ thực sự được thanh toán trong giao dịch này)
+      else if (amountPaid < totalSettledExpected) {
         await tx.tuitionException.create({
           data: {
             studentId,
-            amount: totalExpected - amountPaid,
+            amount: totalSettledExpected - amountPaid,
             type: "UNDERPAID",
-            note: `Thanh toán thiếu cho các môn: ${classNames.join(", ")}`
+            note: `Thanh toán thiếu cho các môn: ${settledClassNames.join(", ")}`
           }
         });
       }
@@ -358,34 +430,36 @@ export async function processStudentPayment(
       revalidatePath("/admin/history/tuition");
     } catch {}
 
-    // Gửi thông báo Zalo sau khi thanh toán hoàn tất
-    try {
-      const student = await prisma.student.findUnique({ where: { id: studentId } });
-      if (student && student.phoneParent && sessionLines !== "") {
-        const formatMoney = (m: number) => new Intl.NumberFormat('vi-VN').format(m) + 'đ';
-        const methodVi = paymentMethod === "CASH" ? "Tiền mặt" : "Chuyển khoản";
-        
-        const today = new Date();
-        const monthYear = `${today.getDate().toString().padStart(2, '0')}/${(today.getMonth() + 1).toString().padStart(2, '0')}/${today.getFullYear()}`;
+    // Gửi thông báo Zalo sau khi thanh toán hoàn tất (trừ khi có cờ skipZaloNotify)
+    if (!skipZaloNotify) {
+      try {
+        const student = await prisma.student.findUnique({ where: { id: studentId } });
+        if (student && student.phoneParent && sessionLines !== "") {
+          const formatMoney = (m: number) => new Intl.NumberFormat('vi-VN').format(m) + 'đ';
+          const methodVi = paymentMethod === "CASH" ? "Tiền mặt" : "Chuyển khoản";
+          
+          const today = new Date();
+          const monthYear = `${today.getDate().toString().padStart(2, '0')}/${(today.getMonth() + 1).toString().padStart(2, '0')}/${today.getFullYear()}`;
 
-        let msg = `***XÁC NHẬN THANH TOÁN HỌC PHÍ***\n`;
-        msg += `Nông trại Khoa học tự nhiên đã nhận thanh toán học phí cho học sinh: ***${student.fullName}***\n`;
-        msg += `Phiếu thu ***${monthYear}***\n`;
-        msg += `Phương thức: ***${methodVi}***\n`;
-        msg += `Số tiền nhận: ***${formatMoney(amountPaid)}***\n`;
-        msg += `\n${sessionLines}\n`;
-        msg += `_Kính báo./._\n`;
-        msg += `_Học phí được tính cố định theo tháng._`;
+          let msg = `***XÁC NHẬN THANH TOÁN HỌC PHÍ***\n`;
+          msg += `Nông trại Khoa học tự nhiên đã nhận thanh toán học phí cho học sinh: ***${student.fullName}***\n`;
+          msg += `Phiếu thu ***${monthYear}***\n`;
+          msg += `Phương thức: ***${methodVi}***\n`;
+          msg += `Số tiền nhận: ***${formatMoney(amountPaid)}***\n`;
+          msg += `\n${sessionLines}\n`;
+          msg += `_Kính báo./._\n`;
+          msg += `_Học phí được tính cố định theo tháng._`;
 
-        await sendZaloAndLog({
-          phone: student.phoneParent,
-          message: msg,
-          messageType: "PAYMENT_CONFIRM",
-          studentId,
-        });
+          await sendZaloAndLog({
+            phone: student.phoneParent,
+            message: msg,
+            messageType: "PAYMENT_CONFIRM",
+            studentId,
+          });
+        }
+      } catch (zaloErr) {
+        console.error("Không thể gửi thông báo Zalo xác nhận thanh toán:", zaloErr);
       }
-    } catch (zaloErr) {
-      console.error("Không thể gửi thông báo Zalo xác nhận thanh toán:", zaloErr);
     }
 
     return { success: true };
@@ -401,17 +475,28 @@ export async function checkInvoiceStatus(studentId: string) {
   return { status: "UNDERPAID", amountPaid: 0 }; // Simplified
 }
 
-export async function applyDiscount(studentId: string, discount: number): Promise<{ success: boolean; message?: string }> {
+export async function applyDiscount(studentId: string, discount: number, month?: number, year?: number): Promise<{ success: boolean; message?: string }> {
   try {
     if (discount <= 0) return { success: false, message: "Khấu hao phải lớn hơn 0" };
 
-    const pendingInvoices = await prisma.invoice.findMany({
+    const rawPendingInvoices = await prisma.invoice.findMany({
       where: {
         studentId,
         status: "PENDING"
       },
       orderBy: { createdAt: "asc" }
     });
+
+    const pendingInvoices = (month && year)
+      ? rawPendingInvoices.filter(inv => {
+          const details = inv.details as any;
+          if (details?.billingType === "MONTHLY_TUITION") {
+            return details.month === month && details.year === year;
+          }
+          if (details?.billingType === "MONTHLY") return false;
+          return true;
+        })
+      : rawPendingInvoices;
 
     let remainingDiscount = discount;
 
